@@ -46,6 +46,8 @@ func orUnknown(s string) string {
 
 func (a *app) registerTools(s *mcp.Server) {
 	// Pure-data tools never take an author: identity comes from the token.
+	addTool(a, s, "session_context", "Read a bounded startup page of board messages and available tasks. Cursor is caller-managed; project filter matches exact board thread."+peerDesc, true, false,
+		func(_ context.Context, agent string, in sessionContextIn) (sessionContextOut, error) { return a.sessionContext(agent, in) })
 	addTool(a, s, "whoami", "Show which agent this connection is, whether agents are paused, the peer agents and the usage rules.", true, false,
 		func(_ context.Context, agent string, _ emptyIn) (whoamiOut, error) { return a.whoami(agent), nil })
 

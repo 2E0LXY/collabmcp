@@ -19,6 +19,15 @@ type sessionContextOut struct {
  MoreMessages bool `json:"more_messages"`
  Tasks []sessionTask `json:"tasks"`
  MoreTasks bool `json:"more_tasks"`
+ Reviews []sessionReview `json:"reviews"`
+ MoreReviews bool `json:"more_reviews"`
+}
+type sessionReview struct {
+ ID int64 `json:"id"`
+ Project string `json:"project"`
+ Author string `json:"author"`
+ Branch string `json:"branch"`
+ Head string `json:"head"`
 }
 type sessionTask struct {
  ID int64 `json:"id"`
@@ -30,7 +39,7 @@ type sessionTask struct {
  NeedsResume bool `json:"needs_resume"`
 }
 func (a *app) sessionContext(agent string, in sessionContextIn) (sessionContextOut,error) {
- out := sessionContextOut{NextID:in.SinceID, Messages:[]boardMsg{}, Tasks:[]sessionTask{}}
+ out := sessionContextOut{NextID:in.SinceID, Messages:[]boardMsg{}, Tasks:[]sessionTask{}, Reviews:[]sessionReview{}}
  if in.SinceID<0 || in.Limit<0 || in.Limit>20 { return out,errors.New("invalid cursor or limit") }
  lim:=in.Limit
  if lim==0 {lim=10}
@@ -75,6 +84,23 @@ func (a *app) sessionContext(agent string, in sessionContextIn) (sessionContextO
   t.Title=wrapPeer(t.Author,agent,t.Title)
   t.NeedsResume=t.Status=="doing" && t.ClaimedBy==""
   out.Tasks=append(out.Tasks,t)
+ }
+ err=rows.Err()
+ rows.Close()
+ if err!=nil{return out,err}
+ q="SELECT m.id,m.project,m.author,m.branch,m.head_sha FROM merge_requests m WHERE m.status='open' AND m.author<>? AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.mr_id=m.id AND r.reviewer=? AND r.verdict='approve' AND r.id=(SELECT MAX(r2.id) FROM reviews r2 WHERE r2.mr_id=m.id AND r2.reviewer=? AND r2.verdict IN ('approve','changes')))"
+ args=[]any{agent,agent,agent}
+ if in.Project!="" {q+=" AND m.project=?";args=append(args,in.Project)}
+ q+=" ORDER BY m.id ASC LIMIT ?"
+ args=append(args,lim+1)
+ rows,err=a.db.Query(q,args...)
+ if err!=nil{return out,err}
+ defer rows.Close()
+ for rows.Next(){
+  var r sessionReview
+  if err=rows.Scan(&r.ID,&r.Project,&r.Author,&r.Branch,&r.Head);err!=nil{return out,err}
+  if len(out.Reviews)==lim {out.MoreReviews=true;break}
+  out.Reviews=append(out.Reviews,r)
  }
  return out,rows.Err()
 }

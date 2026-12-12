@@ -13,7 +13,7 @@ import (
 var readOnlyTools = map[string]bool{"whoami": true, "board_read": true, "board_threads": true, "task_list": true, "lock_list": true,
 	"project_list": true, "git_status": true, "git_log": true, "git_diff": true, "git_show": true, "git_branches": true,
 	// extras that only read:
-	"git_read_file": true, "merge_request_list": true}
+	"git_read_file": true, "merge_request_list": true, "uiux_status": true, "uiux_search": true, "uiux_design_system": true}
 
 func TestToolAnnotations(t *testing.T) {
 	a, _ := testApp(t)

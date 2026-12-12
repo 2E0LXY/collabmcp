@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -80,12 +81,65 @@ func openDB(path string) (*sql.DB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	for _, n := range []string{"claude", "chatgpt"} {
 		if _, err := db.Exec(`INSERT OR IGNORE INTO agents(name,enabled) VALUES(?,1)`, n); err != nil {
 			return nil, err
 		}
 	}
 	return db, nil
+}
+
+// addColumn adds a column to an existing table when it is not there yet.
+func addColumn(db *sql.DB, table, col, def string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('` + table + `')`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil && n == col {
+			found = true
+		}
+	}
+	rows.Close()
+	if found {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + def)
+	return err
+}
+
+// migrate applies additive schema changes to databases created by earlier versions.
+func migrate(db *sql.DB) error {
+	for _, c := range [][3]string{
+		{"oauth_codes", "grant_id", "TEXT NOT NULL DEFAULT ''"},
+		{"oauth_tokens", "grant_id", "TEXT NOT NULL DEFAULT ''"},
+		{"oauth_tokens", "last_used", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := addColumn(db, c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
+	// API tokens created before expiry existed carried a year-2100 sentinel: give them the default lifetime.
+	_, err := db.Exec(`UPDATE oauth_tokens SET expires=? WHERE expires >= ?`,
+		time.Now().Add(time.Duration(defaultTokenTTLDays())*24*time.Hour).Unix(), legacyNoExpiry)
+	return err
+}
+
+// legacyNoExpiry is the sentinel expiry that dashboard API tokens used before M8.
+const legacyNoExpiry = int64(4102444800)
+
+// defaultTokenTTLDays is the lifetime of dashboard API tokens (secret-path tokens): 90 days,
+// or COLLAB_TOKEN_TTL_DAYS (1-3650) when set.
+func defaultTokenTTLDays() int {
+	if n, err := strconv.Atoi(os.Getenv("COLLAB_TOKEN_TTL_DAYS")); err == nil && n >= 1 && n <= 3650 {
+		return n
+	}
+	return 90
 }
 
 func randToken(n int) string {
@@ -130,6 +184,7 @@ func purgeExpired(db *sql.DB) {
 	now := time.Now().Unix()
 	_, _ = db.Exec(`DELETE FROM oauth_codes WHERE expires < ?`, now)
 	_, _ = db.Exec(`DELETE FROM oauth_tokens WHERE expires < ?`, now)
+	purgeUnusedClients(db, time.Now())
 	_, _ = db.Exec(`DELETE FROM sessions WHERE expires < ?`, now)
 	_, _ = db.Exec(`DELETE FROM locks WHERE expires < ?`, now)
 	_, _ = db.Exec(`DELETE FROM audit WHERE ts < ?`, now-int64(auditRetention.Seconds()))

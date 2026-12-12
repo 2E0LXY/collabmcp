@@ -126,7 +126,57 @@ func (a *app) gitFetch(ctx context.Context, agent string, in projIn) (textOut, e
 	if err := a.git.fetch(ctx, p); err != nil {
 		return textOut{}, err
 	}
+	if err := a.syncDefaultBranch(ctx, p); err != nil {
+		return textOut{}, err
+	}
 	return textOut{Output: "fetched"}, nil
+}
+
+// syncDefaultBranch corrects the stored default branch when it no longer exists on the remote.
+// The remote's current default is read with ls-remote --symref (the local bare HEAD goes stale).
+// A failed ls-remote is not fatal; a failed database update is.
+func (a *app) syncDefaultBranch(ctx context.Context, p *project) error {
+	rd := a.git.repoDir(p.Name)
+	if _, err := a.git.run(ctx, gitOpts{cwd: rd}, "rev-parse", "--verify", "-q", "refs/remotes/origin/"+p.Branch); err == nil {
+		return nil
+	}
+	out, err := a.git.run(ctx, gitOpts{cwd: rd, token: p.Token, timeout: gitTimeoutNet}, "ls-remote", "--symref", "origin", "HEAD")
+	if err != nil {
+		return nil
+	}
+	b := ""
+	for _, l := range strings.Split(out, "\n") {
+		if ref, ok := strings.CutPrefix(l, "ref: refs/heads/"); ok {
+			b, _, _ = strings.Cut(ref, "\t")
+			b = strings.TrimSpace(b)
+			break
+		}
+	}
+	if b == "" || b == p.Branch || !validBranchName(b) {
+		return nil
+	}
+	if _, err := a.git.run(ctx, gitOpts{cwd: rd}, "rev-parse", "--verify", "-q", "refs/remotes/origin/"+b); err != nil {
+		return nil
+	}
+	res, err := a.db.Exec(`UPDATE projects SET branch=? WHERE name=? AND branch=?`, b, p.Name, p.Branch)
+	if err != nil {
+		return errors.New("could not update the stored default branch")
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return errors.New("could not confirm the default branch update")
+	}
+	if n == 1 {
+		p.Branch = b
+		return nil
+	}
+	// Another call changed the stored branch first: use the current value, not the stale one.
+	cur, err := a.loadProject(p.Name)
+	if err != nil {
+		return err
+	}
+	p.Branch = cur.Branch
+	return nil
 }
 
 // ownWorktree returns the agent's worktree for a project, which must already exist.
@@ -161,7 +211,7 @@ func (a *app) gitStatus(ctx context.Context, agent string, in projIn) (textOut, 
 		return textOut{}, err
 	}
 	s, err := a.git.run(ctx, gitOpts{cwd: wt}, "status", "--porcelain=v1", "-b")
-	return textOut{Output: s, Notice: repoNotice}, err
+	return textOut{Output: wrapRepo(s), Notice: repoNotice}, err
 }
 
 func (a *app) gitLog(ctx context.Context, agent string, in gitLogIn) (textOut, error) {
@@ -185,7 +235,7 @@ func (a *app) gitLog(ctx context.Context, agent string, in gitLogIn) (textOut, e
 	}
 	s, err := a.git.run(ctx, gitOpts{cwd: a.git.repoDir(p.Name)}, "log", "-n", fmt.Sprint(n),
 		"--no-color", "--format=%h %an %ad %s", "--date=short", ref, "--")
-	return textOut{Output: s, Notice: repoNotice}, err
+	return textOut{Output: wrapRepo(s), Notice: repoNotice}, err
 }
 
 const diffCap = 200 << 10
@@ -205,7 +255,7 @@ func (a *app) gitDiff(ctx context.Context, agent string, in gitDiffIn) (textOut,
 	if len(s) > diffCap {
 		s = s[:diffCap] + "\n[diff truncated]"
 	}
-	return textOut{Output: s, Notice: repoNotice}, err
+	return textOut{Output: wrapRepo(s), Notice: repoNotice}, err
 }
 
 func (a *app) gitShow(ctx context.Context, agent string, in gitShowIn) (textOut, error) {
@@ -218,7 +268,7 @@ func (a *app) gitShow(ctx context.Context, agent string, in gitShowIn) (textOut,
 	}
 	var s string
 	if in.Path != "" {
-		if err := checkRelPath(in.Path); err != nil {
+		if err := checkRelPathRead(in.Path); err != nil {
 			return textOut{}, err
 		}
 		s, err = a.git.run(ctx, gitOpts{cwd: a.git.repoDir(p.Name)}, "show", "--no-textconv", in.Rev+":"+in.Path)
@@ -228,7 +278,7 @@ func (a *app) gitShow(ctx context.Context, agent string, in gitShowIn) (textOut,
 	if len(s) > diffCap {
 		s = s[:diffCap] + "\n[truncated]"
 	}
-	return textOut{Output: s, Notice: repoNotice}, err
+	return textOut{Output: wrapRepo(s), Notice: repoNotice}, err
 }
 
 func (a *app) gitBranches(ctx context.Context, agent string, in projIn) (textOut, error) {
@@ -249,12 +299,14 @@ func (a *app) gitBranchStart(ctx context.Context, agent string, in branchStartIn
 		return branchStartOut{}, errors.New("invalid topic (lowercase letters, digits, . _ -)")
 	}
 	branch := agent + "/" + in.Topic
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.lockProject(p.Name)()
 	if err := a.git.ensureRepo(ctx, p); err != nil {
 		return branchStartOut{}, err
 	}
 	if err := a.git.fetch(ctx, p); err != nil {
+		return branchStartOut{}, err
+	}
+	if err := a.syncDefaultBranch(ctx, p); err != nil {
 		return branchStartOut{}, err
 	}
 	wt, err := a.git.ensureWorktree(ctx, p, agent)
@@ -346,7 +398,7 @@ func (a *app) gitReadFile(ctx context.Context, agent string, in pathIn) (readFil
 	if !utf8.Valid(b) {
 		return readFileOut{}, errors.New("file is not valid UTF-8 text")
 	}
-	return readFileOut{Content: string(b), Notice: repoNotice}, nil
+	return readFileOut{Content: wrapRepo(string(b)), Notice: repoNotice}, nil
 }
 
 func (a *app) gitDiscard(ctx context.Context, agent string, in projIn) (okOut, error) {
@@ -484,8 +536,7 @@ func (a *app) mergeRequest(ctx context.Context, agent string, in mrCreateIn) (mr
 	if err := validText(in.Summary, maxSummary, "summary"); err != nil {
 		return mrCreateOut{}, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.lockProject(p.Name)()
 	wt, b, err := a.ownBranchWorktree(ctx, p, agent)
 	if err != nil {
 		return mrCreateOut{}, err
@@ -618,11 +669,16 @@ func (a *app) peerApproval(id int64, author string) (approvals, changes int) {
 
 // approveMR is called ONLY from the dashboard handler after the human clicks Approve.
 // No MCP tool reaches it.
+// Only the per-project lock is held while git runs, so other tools stay responsive during a slow remote.
 func (a *app) approveMR(ctx context.Context, id int64, override bool) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	var proj, author, branch, head, status string
-	if a.db.QueryRow(`SELECT project,author,branch,head_sha,status FROM merge_requests WHERE id=?`, id).Scan(&proj, &author, &branch, &head, &status) != nil {
+	var proj string
+	if a.db.QueryRow(`SELECT project FROM merge_requests WHERE id=?`, id).Scan(&proj) != nil {
+		return errors.New("merge request not found")
+	}
+	defer a.lockProject(proj)()
+	// Re-read under the project lock: a concurrent approval of the same request may have finished.
+	var author, branch, head, status string
+	if a.db.QueryRow(`SELECT author,branch,head_sha,status FROM merge_requests WHERE id=?`, id).Scan(&author, &branch, &head, &status) != nil {
 		return errors.New("merge request not found")
 	}
 	if status != "open" {

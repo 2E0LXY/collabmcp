@@ -133,3 +133,7 @@ Out of scope: a compromised VPS or owner browser, and a model deliberately ignor
 ## Development
 
 `go vet ./... && go test ./...` (tests build local bare git repos and need `git`). Releases: bump `VERSION` on `main`; `release.yml` tests, builds and creates the tag and prerelease server-side. Nothing pushes tags.
+
+## Harness-inspired workflow
+
+All projects (including newly registered projects) receive a server-defined workflow checklist in `whoami` and task views. The three-iteration limit is advisory and applies within the active human session. Agents should establish baseline tests, make bounded changes, verify results and report blockers before using existing merge review. This is a workflow integration, not the native Google Harness² engine. No model calls, background agents, automatic test execution, persistent learning database, cross-project data export or automatic merges are introduced. Existing rules and approvals remain unchanged.

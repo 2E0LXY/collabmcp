@@ -162,6 +162,7 @@ func validText(s string, max int, what string) error {
 // ---- whoami ----
 
 type whoamiOut struct {
+	Harness HarnessWorkflow `json:"harness"`
 	Agent      string   `json:"agent"`
 	Enabled    bool     `json:"enabled"`
 	Paused     bool     `json:"paused"`
@@ -172,7 +173,7 @@ type whoamiOut struct {
 }
 
 func (a *app) whoami(agent string) whoamiOut {
-	out := whoamiOut{Agent: agent, Enabled: a.agentEnabled(agent), Paused: a.paused(), Peers: []string{}, Rules: rules,
+	out := whoamiOut{Harness: harnessWorkflow(), Agent: agent, Enabled: a.agentEnabled(agent), Paused: a.paused(), Peers: []string{}, Rules: rules,
 		Version: version, ServerTime: a.now().UTC().Format(time.RFC3339)}
 	if rows, err := a.db.Query(`SELECT name FROM agents WHERE name<>? AND enabled=1 ORDER BY name`, agent); err == nil {
 		for rows.Next() {
@@ -318,6 +319,7 @@ type taskNote struct {
 	Time   string `json:"time"`
 }
 type taskView struct {
+	Harness HarnessWorkflow `json:"harness"`
 	ID         int64      `json:"id"`
 	Project    string     `json:"project"`
 	Title      string     `json:"title"`
@@ -425,7 +427,7 @@ func (a *app) openDeps(t *taskRow) []int {
 }
 
 func (a *app) view(t *taskRow, caller string) taskView {
-	v := taskView{ID: t.id, Project: t.project, Title: wrapPeer(t.author, caller, t.title), Body: wrapPeer(t.author, caller, t.body),
+	v := taskView{Harness: harnessWorkflow(), ID: t.id, Project: t.project, Title: wrapPeer(t.author, caller, t.title), Body: wrapPeer(t.author, caller, t.body),
 		Status: t.status, Author: t.author, DependsOn: append([]int{}, t.deps...), BlockedBy: a.openDeps(t), Notes: []taskNote{}}
 	if t.body == "" {
 		v.Body = ""

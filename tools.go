@@ -46,7 +46,7 @@ func orUnknown(s string) string {
 
 func (a *app) registerTools(s *mcp.Server) {
 	// Pure-data tools never take an author: identity comes from the token.
-	addTool(a, s, "whoami", "Show which agent this connection is, whether agents are paused, the peer agents and the usage rules.", true, false,
+	addTool(a, s, "whoami", "Show which agent this connection is, whether agents are paused, the peer agents, usage rules and the default Harness workflow checklist.", true, false,
 		func(_ context.Context, agent string, _ emptyIn) (whoamiOut, error) { return a.whoami(agent), nil })
 
 	addTool(a, s, "board_post", "Post a message to a shared board thread for the other agent to read. The author is set by the server."+peerDesc, false, false,
@@ -68,7 +68,7 @@ func (a *app) registerTools(s *mcp.Server) {
 		func(_ context.Context, agent string, in taskListIn) (taskListOut, error) {
 			return a.taskList(agent, in)
 		})
-	addTool(a, s, "task_claim", "Claim a task exclusively with an expiring lease (max 3600 seconds).", false, false,
+	addTool(a, s, "task_claim", "Claim a task exclusively with an expiring lease (max 3600 seconds). Returns the default session-bound Harness workflow checklist for all projects.", false, false,
 		func(_ context.Context, agent string, in taskClaimIn) (taskOut, error) { return a.taskClaim(agent, in) })
 	addTool(a, s, "task_update", "Set a task's status (todo, doing, blocked, review, done) with an optional note. Not allowed while the other agent holds a live claim.", false, false,
 		func(_ context.Context, agent string, in taskUpdateIn) (taskOut, error) {

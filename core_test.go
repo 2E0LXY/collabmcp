@@ -152,7 +152,7 @@ func TestWhoamiRules(t *testing.T) {
 	if len(w.Rules) != 7 || !strings.HasPrefix(w.Rules[0], "(a)") || !strings.HasPrefix(w.Rules[6], "(g)") {
 		t.Fatalf("rules: %v", w.Rules)
 	}
-	if len(w.Peers) != 1 || w.Peers[0] != "chatgpt" {
+	if len(w.Peers) != 2 || w.Peers[0] != "chatgpt" || w.Peers[1] != "gemini" {
 		t.Fatalf("peers: %v", w.Peers)
 	}
 }

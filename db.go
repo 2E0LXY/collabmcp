@@ -80,7 +80,7 @@ func openDB(path string) (*sql.DB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
-	for _, n := range []string{"claude", "chatgpt"} {
+	for _, n := range []string{"claude", "chatgpt", "gemini"} {
 		if _, err := db.Exec(`INSERT OR IGNORE INTO agents(name,enabled) VALUES(?,1)`, n); err != nil {
 			return nil, err
 		}

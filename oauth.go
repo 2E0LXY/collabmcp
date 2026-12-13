@@ -24,7 +24,7 @@ const (
 	codeTTL    = 5 * time.Minute
 )
 
-// Only Claude and ChatGPT may register as OAuth clients.
+// Trusted OAuth callback hosts; Gemini callbacks are restricted separately.
 var allowedRedirectHosts = map[string]bool{
 	"claude.ai":           true,
 	"claude.com":          true,
@@ -41,6 +41,16 @@ func redirectAllowed(raw string) bool {
 	// RFC 8252 loopback redirects for native clients (e.g. Codex CLI): http, IP literal or localhost, any port.
 	if u.Scheme == "http" {
 		return h == "127.0.0.1" || h == "::1" || h == "localhost"
+	}
+	if u.Scheme == "https" && (h == "oauth-redirect.googleusercontent.com" || h == "oauth-redirect-sandbox.googleusercontent.com" || h == "oauth-redirect-test.googleusercontent.com") {
+		if u.Port() != "" && u.Port() != "443" {
+			return false
+		}
+		if u.RawPath != "" || u.RawQuery != "" {
+			return false
+		}
+		parts := strings.Split(u.Path, "/")
+		return len(parts) == 3 && (parts[1] == "r" || parts[1] == "a") && parts[2] != "" && parts[2] != "." && parts[2] != ".." && !strings.ContainsAny(parts[2], "\\%")
 	}
 	return u.Scheme == "https" && allowedRedirectHosts[h]
 }

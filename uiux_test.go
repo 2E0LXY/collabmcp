@@ -15,9 +15,8 @@ func TestUIUXSearchArguments(t *testing.T) {
 		{Query:"x",Domain:"../../etc"},
 		{Query:"x",Domain:"ux",Stack:"react"},
 		{Query:"x",Limit:11},
-		{Query:"x\n"},
+		{Query:"x\ny"},
 	} {
-		if in.Query=="x\n" { continue } // surrounding whitespace is normalized
 		if _,err:=uiuxSearchArgs(in); err==nil { t.Fatalf("accepted invalid input %+v",in) }
 	}
 }
@@ -33,4 +32,10 @@ func TestUIUXOutputBound(t *testing.T) {
 	var b uiuxBuffer
 	_,_ = b.Write([]byte(strings.Repeat("x",uiuxMaxOutput+1)))
 	if b.Len()!=uiuxMaxOutput || !b.overflow {t.Fatal("output cap failed")}
+}
+
+func TestUIUXSessionGuidance(t *testing.T) {
+	a, _ := testApp(t)
+	w := a.whoami("chatgpt")
+	if !strings.Contains(w.UIUXGuidance, "UI/UX Pro Max") || len(w.Rules) != 7 { t.Fatal("UI guidance missing or existing rules changed") }
 }

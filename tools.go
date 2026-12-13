@@ -45,6 +45,7 @@ func orUnknown(s string) string {
 }
 
 func (a *app) registerTools(s *mcp.Server) {
+	a.registerUIUX(s)
 	// Pure-data tools never take an author: identity comes from the token.
 	addTool(a, s, "whoami", "Show which agent this connection is, whether agents are paused, the peer agents and the usage rules.", true, false,
 		func(_ context.Context, agent string, _ emptyIn) (whoamiOut, error) { return a.whoami(agent), nil })

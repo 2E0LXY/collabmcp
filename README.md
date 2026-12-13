@@ -133,3 +133,13 @@ Out of scope: a compromised VPS or owner browser, and a model deliberately ignor
 ## Development
 
 `go vet ./... && go test ./...` (tests build local bare git repos and need `git`). Releases: bump `VERSION` on `main`; `release.yml` tests, builds and creates the tag and prerelease server-side. Nothing pushes tags.
+
+## UI/UX Pro Max integration
+
+All registered projects can access the same local, read-only design catalog. The agent should consult it for interface work and skip it for nonvisual tasks. No agent loops, API calls, arbitrary commands, repository writes, or automatic merges are added. MCP gate and audit apply to all three tools. The upstream package is pinned to d638695a5f42a9ccf347025b6703872183d86f1d; the owner installs its src/ui-ux-pro-max contents (with upstream license) at /opt/collabmcp-uiux/d638695a5f42a9ccf347025b6703872183d86f1d, root-owned and read-only to the service. Python 3 is required. Do not grant agents write access to this directory.
+
+- uiux_status: installation presence and pinned revision.
+- uiux_search: domain or framework search, bounded results.
+- uiux_design_system: design-system or DTCG/CSS tokens, read-only.
+
+Use generic search terms: tool arguments are audited. Persist reviewed project design decisions through ordinary guarded git tools, never through the search process. Test screenshots, actual button behavior, accessibility and device layouts separately. Search output is guidance, not proof that the interface passes tests. Existing human review and merge controls remain unchanged.

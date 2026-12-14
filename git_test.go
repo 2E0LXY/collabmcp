@@ -241,7 +241,7 @@ func TestGitFlowAndGuardrails(t *testing.T) {
 	if _, err := a.gitWriteFile(ctx, "claude", writeFileIn{p, "docs/new.md", "# new\n"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := a.gitReadFile(ctx, "claude", pathIn{p, "docs/new.md"}); err != nil || got.Content != "# new\n" {
+	if got, err := a.gitReadFile(ctx, "claude", pathIn{p, "docs/new.md"}); err != nil || !strings.Contains(got.Content, "\n# new\n\n[end of repository content ") {
 		t.Fatalf("read back: %+v %v", got, err)
 	}
 	cm, err := a.gitCommit(ctx, "claude", commitIn{p, "add docs"})
@@ -261,7 +261,7 @@ func TestGitFlowAndGuardrails(t *testing.T) {
 	if _, err := a.gitLog(ctx, "claude", gitLogIn{Project: p, Ref: "--output=/tmp/x"}); err == nil {
 		t.Fatal("option-like ref accepted")
 	}
-	if sh, err := a.gitShow(ctx, "claude", gitShowIn{p, "claude/feature", "docs/new.md"}); err != nil || sh.Output != "# new\n" {
+	if sh, err := a.gitShow(ctx, "claude", gitShowIn{p, "claude/feature", "docs/new.md"}); err != nil || !strings.Contains(sh.Output, "\n# new\n\n[end of repository content ") {
 		t.Fatalf("show: %+v %v", sh, err)
 	}
 	if _, err := a.gitShow(ctx, "claude", gitShowIn{Project: p, Rev: "claude/feature", Path: ".env"}); err == nil {
@@ -441,5 +441,43 @@ func TestProjectListHidesToken(t *testing.T) {
 	_ = a.db.QueryRow(`SELECT token_enc FROM projects`).Scan(&stored)
 	if strings.Contains(stored, "SUPERSECRET") {
 		t.Fatal("token stored in clear")
+	}
+}
+
+func TestDefaultBranchCorrectedOnFetch(t *testing.T) {
+	a, _ := testApp(t)
+	remote := mkRemote(t)
+	// Rename the remote's default branch so the registered "main" no longer exists there.
+	gitRaw(t, remote, "branch", "-m", "main", "trunk")
+	gitRaw(t, remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+	addProject(t, a, "p", remote) // registered with branch "main"
+	if _, err := a.gitFetch(ctxAs("claude"), "claude", projIn{Project: "p"}); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	p, err := a.loadProject("p")
+	if err != nil || p.Branch != "trunk" {
+		t.Fatalf("default branch not corrected: %v %v", p, err)
+	}
+	if _, err := a.gitBranchStart(ctxAs("claude"), "claude", branchStartIn{Project: "p", Topic: "x"}); err != nil {
+		t.Fatalf("branch start after correction: %v", err)
+	}
+}
+
+func TestDefaultBranchCorrectedAfterRemoteRenameFollowingFirstFetch(t *testing.T) {
+	a, _ := testApp(t)
+	remote := mkRemote(t)
+	addProject(t, a, "p", remote) // branch "main", exists
+	if _, err := a.gitFetch(ctxAs("claude"), "claude", projIn{Project: "p"}); err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+	// Remote renames its default AFTER the initial clone; the local bare HEAD is now stale.
+	gitRaw(t, remote, "branch", "-m", "main", "trunk")
+	gitRaw(t, remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+	if _, err := a.gitFetch(ctxAs("claude"), "claude", projIn{Project: "p"}); err != nil {
+		t.Fatalf("second fetch: %v", err)
+	}
+	p, err := a.loadProject("p")
+	if err != nil || p.Branch != "trunk" {
+		t.Fatalf("stale HEAD not handled: %v %v", p, err)
 	}
 }

@@ -10,18 +10,19 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
 )
 
 const (
-	accessTTL  = time.Hour
-	refreshTTL = 30 * 24 * time.Hour
-	codeTTL    = 5 * time.Minute
+	accessTTL = time.Hour
+	codeTTL   = 5 * time.Minute
 )
 
 // Trusted OAuth callback hosts; Gemini callbacks are restricted separately.
@@ -59,14 +60,83 @@ type authServer struct {
 	db     *sql.DB
 	issuer string
 
-	mu          sync.Mutex
-	fails       map[string]*failState
-	global      []time.Time
-	globalUntil time.Time
+	mu     sync.Mutex
+	fails  map[string]*failState // keyed by IP, and by IP|account
+	acct   map[string]*failState // keyed by account name (slows only)
+	global []time.Time           // recent failures from anywhere (slows only)
+	sleep  func(time.Duration)
+
+	totpNow func() time.Time // test hook; nil means time.Now
+
+	regMu  sync.Mutex
+	regLog map[string][]time.Time
+}
+
+const (
+	maxClients         = 500
+	registerPerIPHour  = 10
+	unusedClientMaxAge = 24 * time.Hour
+	registerTrackedIPs = 10000
+)
+
+// registerAllowed applies the per-IP registration rate (registerPerIPHour per hour).
+func (a *authServer) registerAllowed(ip string) bool {
+	a.regMu.Lock()
+	defer a.regMu.Unlock()
+	now := time.Now()
+	if a.regLog == nil || len(a.regLog) > registerTrackedIPs {
+		a.regLog = map[string][]time.Time{}
+	}
+	keep := a.regLog[ip][:0]
+	for _, t := range a.regLog[ip] {
+		if now.Sub(t) < time.Hour {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) >= registerPerIPHour {
+		a.regLog[ip] = keep
+		return false
+	}
+	a.regLog[ip] = append(keep, now)
+	return true
+}
+
+// purgeUnusedClients removes clients older than 24 h that never completed authorisation
+// (no code or token was ever issued for them, or all of those have expired and been purged).
+func purgeUnusedClients(db *sql.DB, now time.Time) {
+	_, _ = db.Exec(`DELETE FROM oauth_clients WHERE created < ?
+		AND id NOT IN (SELECT client_id FROM oauth_tokens)
+		AND id NOT IN (SELECT client_id FROM oauth_codes)`, now.Add(-unusedClientMaxAge).Unix())
+}
+
+// totpStep returns the 30-second step of the first code in the +-1 window that equals code, or -1.
+func totpStep(secret, code string, now time.Time) int64 {
+	code = strings.TrimSpace(code)
+	opts := totp.ValidateOpts{Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1}
+	cur := now.Unix() / 30
+	found := int64(-1)
+	for _, c := range []int64{cur - 1, cur, cur + 1} {
+		want, err := totp.GenerateCodeCustom(secret, time.Unix(c*30, 0), opts)
+		if err == nil && subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
+			found = c
+		}
+	}
+	return found
+}
+
+// consumeTOTPStep records step as used for account. It returns false when that step, or a later one,
+// was already used, so a code cannot be replayed within its validity window.
+func consumeTOTPStep(db *sql.DB, account string, step int64) bool {
+	k := "totp_last_step:" + acctKey(account)
+	_, _ = db.Exec(`INSERT OR IGNORE INTO settings(k,v) VALUES(?,'0')`, k)
+	res, err := db.Exec(`UPDATE settings SET v=? WHERE k=? AND CAST(v AS INTEGER) < ?`, strconv.FormatInt(step, 10), k, step)
+	n, nerr := rowsAffected(res, err)
+	return nerr == nil && n == 1
 }
 
 // credsOK checks username, password and (when enabled) the TOTP code.
-// Every check runs, so timing does not reveal which part was wrong.
+// Every check runs, so timing does not reveal which part was wrong. A TOTP code is accepted
+// once per account: a replay of an already-used time step fails.
 func (a *authServer) credsOK(user, pw, code string) bool {
 	hash := getSetting(a.db, "pw_hash")
 	if hash == "" {
@@ -74,11 +144,24 @@ func (a *authServer) credsOK(user, pw, code string) bool {
 	}
 	uOK := subtle.ConstantTimeCompare([]byte(user), []byte(getSetting(a.db, "admin_user"))) == 1
 	pOK := bcrypt.CompareHashAndPassword([]byte(hash), []byte(pw)) == nil
-	tOK := true
+	step := int64(0)
 	if sec := getSetting(a.db, "totp_secret"); sec != "" {
-		tOK = totp.Validate(strings.TrimSpace(code), sec)
+		now := time.Now
+		if a.totpNow != nil {
+			now = a.totpNow
+		}
+		step = totpStep(sec, code, now())
+		if step < 0 {
+			return false
+		}
 	}
-	return uOK && pOK && tOK
+	if !(uOK && pOK) {
+		return false
+	}
+	if step > 0 && !consumeTOTPStep(a.db, user, step) {
+		return false
+	}
+	return true
 }
 
 type failState struct {
@@ -88,7 +171,8 @@ type failState struct {
 }
 
 func newAuthServer(db *sql.DB, issuer string) *authServer {
-	return &authServer{db: db, issuer: strings.TrimRight(issuer, "/"), fails: map[string]*failState{}}
+	return &authServer{db: db, issuer: strings.TrimRight(issuer, "/"), fails: map[string]*failState{},
+		acct: map[string]*failState{}, sleep: time.Sleep}
 }
 
 func clientIP(r *http.Request) string {
@@ -96,63 +180,111 @@ func clientIP(r *http.Request) string {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	// Trust X-Forwarded-For only from the local Caddy.
+	// Trust X-Forwarded-For only from the local Caddy, and then only the LAST entry: that is the
+	// address Caddy itself appended. Earlier entries are client-supplied and can be forged.
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			return strings.TrimSpace(strings.Split(xff, ",")[0])
+		for _, h := range r.Header.Values("X-Forwarded-For") {
+			parts := strings.Split(h, ",")
+			if c := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); c != nil {
+				host = c.String()
+			}
 		}
 	}
 	return host
 }
 
+// Login throttling. Hard lockouts are keyed by client IP (and by IP plus account name), so a
+// third party can lock out only their own address, never the owner. Per-account and global
+// failure counts only slow failed attempts down; a correct credential is never delayed or refused
+// by them.
+const (
+	ipFailLimit      = 5
+	ipLockFor        = 30 * time.Minute
+	acctSlowAfter    = 3
+	globalSlowAfter  = 30
+	globalWindow     = 10 * time.Minute
+	maxFailDelay     = 3 * time.Second
+	failStateEntries = 10000
+)
+
+func acctKey(user string) string {
+	user = strings.ToLower(strings.TrimSpace(user))
+	if len(user) > 64 {
+		user = user[:64]
+	}
+	return user
+}
+
+// locked reports whether this client IP is hard-locked.
 func (a *authServer) locked(ip string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if time.Now().Before(a.globalUntil) {
-		return true
-	}
 	f := a.fails[ip]
 	return f != nil && time.Now().Before(f.until)
 }
 
-func (a *authServer) recordFail(ip string) {
+// recordFail notes a failed attempt from ip against account and then sleeps for the soft delay.
+func (a *authServer) recordFail(ip, account string) {
+	d := a.noteFail(ip, account)
+	if d > 0 && a.sleep != nil {
+		a.sleep(d)
+	}
+}
+
+func (a *authServer) noteFail(ip, account string) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	// Global throttle: 30 failures in 10 minutes from anywhere pauses all logins for 10 minutes.
 	now := time.Now()
 	keep := a.global[:0]
 	for _, t := range a.global {
-		if now.Sub(t) < 10*time.Minute {
+		if now.Sub(t) < globalWindow {
 			keep = append(keep, t)
 		}
 	}
 	a.global = append(keep, now)
-	if len(a.global) >= 30 {
-		a.globalUntil = now.Add(10 * time.Minute)
-		a.global = nil
+
+	bump := func(m map[string]*failState, key string, limit int, lock time.Duration) *failState {
+		f := m[key]
+		if f == nil {
+			f = &failState{}
+			m[key] = f
+		}
+		if now.Sub(f.last) > time.Hour {
+			f.n = 0
+		}
+		f.n++
+		f.last = now
+		if limit > 0 && f.n >= limit {
+			f.until = now.Add(lock)
+			f.n = 0
+		}
+		return f
 	}
-	f := a.fails[ip]
-	if f == nil {
-		f = &failState{}
-		a.fails[ip] = f
+	bump(a.fails, ip, ipFailLimit, ipLockFor)
+	// Per IP and account: a lock that cannot affect any other address.
+	bump(a.fails, ip+"|"+acctKey(account), ipFailLimit, ipLockFor)
+	af := bump(a.acct, acctKey(account), 0, 0)
+	if len(a.fails) > failStateEntries || len(a.acct) > failStateEntries {
+		a.fails, a.acct = map[string]*failState{}, map[string]*failState{}
 	}
-	if time.Since(f.last) > time.Hour {
-		f.n = 0
+	var d time.Duration
+	if af.n > acctSlowAfter {
+		d = time.Duration(af.n-acctSlowAfter) * 250 * time.Millisecond
 	}
-	f.n++
-	f.last = time.Now()
-	if f.n >= 5 {
-		f.until = time.Now().Add(30 * time.Minute)
-		f.n = 0
+	if len(a.global) > globalSlowAfter {
+		d += time.Duration(len(a.global)-globalSlowAfter) * 100 * time.Millisecond
 	}
-	if len(a.fails) > 10000 {
-		a.fails = map[string]*failState{}
+	if d > maxFailDelay {
+		d = maxFailDelay
 	}
+	return d
 }
 
-func (a *authServer) recordOK(ip string) {
+func (a *authServer) recordOK(ip, account string) {
 	a.mu.Lock()
 	delete(a.fails, ip)
+	delete(a.fails, ip+"|"+acctKey(account))
+	delete(a.acct, acctKey(account))
 	a.mu.Unlock()
 }
 
@@ -196,6 +328,11 @@ func (a *authServer) routes(mux *http.ServeMux) {
 }
 
 func (a *authServer) register(w http.ResponseWriter, r *http.Request) {
+	if !a.registerAllowed(clientIP(r)) {
+		w.Header().Set("Retry-After", "3600")
+		oauthErr(w, 429, "temporarily_unavailable", "too many registrations from this address")
+		return
+	}
 	var req struct {
 		ClientName   string   `json:"client_name"`
 		RedirectURIs []string `json:"redirect_uris"`
@@ -216,10 +353,15 @@ func (a *authServer) register(w http.ResponseWriter, r *http.Request) {
 	}
 	id := randToken(16)
 	uris, _ := json.Marshal(req.RedirectURIs)
+	purgeUnusedClients(a.db, time.Now())
 	var n int
-	_ = a.db.QueryRow(`SELECT COUNT(*) FROM oauth_clients`).Scan(&n)
-	if n > 200 {
-		_, _ = a.db.Exec(`DELETE FROM oauth_clients WHERE created < ?`, time.Now().Add(-30*24*time.Hour).Unix())
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM oauth_clients`).Scan(&n); err != nil {
+		oauthErr(w, 500, "server_error", "")
+		return
+	}
+	if n >= maxClients {
+		oauthErr(w, 503, "temporarily_unavailable", "client registration is full")
+		return
 	}
 	if _, err := a.db.Exec(`INSERT INTO oauth_clients(id,name,redirect_uris,created) VALUES(?,?,?,?)`, id, name, string(uris), time.Now().Unix()); err != nil {
 		oauthErr(w, 500, "server_error", "")
@@ -356,20 +498,20 @@ func (a *authServer) authorizePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.credsOK(f.Get("username"), f.Get("password"), f.Get("totp")) {
-		a.recordFail(ip)
+		a.recordFail(ip, f.Get("username"))
 		audit(a.db, "admin", "oauth_login", ip, "failed")
 		rerender(401, "Invalid credentials.")
 		return
 	}
-	a.recordOK(ip)
+	a.recordOK(ip, f.Get("username"))
 	agent := f.Get("agent")
 	if !a.agentOK(agent) {
 		rerender(400, "Choose an enabled agent.")
 		return
 	}
 	code := randToken(32)
-	_, err = a.db.Exec(`INSERT INTO oauth_codes(hash,client_id,redirect_uri,challenge,agent,expires) VALUES(?,?,?,?,?,?)`,
-		hashToken(code), clientID, redirect, challenge, agent, time.Now().Add(codeTTL).Unix())
+	_, err = a.db.Exec(`INSERT INTO oauth_codes(hash,client_id,redirect_uri,challenge,agent,expires,grant_id) VALUES(?,?,?,?,?,?,?)`,
+		hashToken(code), clientID, redirect, challenge, agent, time.Now().Add(codeTTL).Unix(), randToken(12))
 	if err != nil {
 		http.Error(w, "server error", 500)
 		return
@@ -385,12 +527,35 @@ func (a *authServer) authorizePost(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, u.String(), http.StatusFound)
 }
 
-func (a *authServer) issue(clientID, agent string) map[string]any {
+// issue creates an access/refresh pair belonging to grant. Both rows are written in one transaction.
+func (a *authServer) issue(clientID, agent, grant string) (map[string]any, error) {
 	at, rt := randToken(32), randToken(32)
 	now := time.Now()
-	_, _ = a.db.Exec(`INSERT INTO oauth_tokens(hash,kind,client_id,agent,expires) VALUES(?,?,?,?,?)`, hashToken(at), "access", clientID, agent, now.Add(accessTTL).Unix())
-	_, _ = a.db.Exec(`INSERT INTO oauth_tokens(hash,kind,client_id,agent,expires) VALUES(?,?,?,?,?)`, hashToken(rt), "refresh", clientID, agent, now.Add(refreshTTL).Unix())
-	return map[string]any{"access_token": at, "token_type": "Bearer", "expires_in": int(accessTTL.Seconds()), "refresh_token": rt}
+	tx, err := a.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	for _, r := range []struct {
+		tok, kind string
+		exp       int64
+	}{{at, "access", now.Add(accessTTL).Unix()}, {rt, "refresh", noExpiry}} {
+		if _, err := tx.Exec(`INSERT INTO oauth_tokens(hash,kind,client_id,agent,expires,grant_id) VALUES(?,?,?,?,?,?)`,
+			hashToken(r.tok), r.kind, clientID, agent, r.exp, grant); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"access_token": at, "token_type": "Bearer", "expires_in": int(accessTTL.Seconds()), "refresh_token": rt}, nil
+}
+
+// revokeGrant removes every token (access, refresh and used-refresh tombstones) of one grant.
+func (a *authServer) revokeGrant(grant string) {
+	if grant != "" {
+		_, _ = a.db.Exec(`DELETE FROM oauth_tokens WHERE grant_id=?`, grant)
+	}
 }
 
 func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
@@ -402,7 +567,7 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 	switch r.PostForm.Get("grant_type") {
 	case "authorization_code":
 		code, verifier := r.PostForm.Get("code"), r.PostForm.Get("code_verifier")
-		var clientID, redirect, challenge, agent string
+		var clientID, redirect, challenge, agent, grant string
 		var exp int64
 		tx, err := a.db.Begin()
 		if err != nil {
@@ -410,14 +575,19 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer tx.Rollback()
-		err = tx.QueryRow(`SELECT client_id,redirect_uri,challenge,agent,expires FROM oauth_codes WHERE hash=?`, hashToken(code)).Scan(&clientID, &redirect, &challenge, &agent, &exp)
+		err = tx.QueryRow(`SELECT client_id,redirect_uri,challenge,agent,expires,grant_id FROM oauth_codes WHERE hash=?`, hashToken(code)).Scan(&clientID, &redirect, &challenge, &agent, &exp, &grant)
 		if err != nil {
 			oauthErr(w, 400, "invalid_grant", "unknown code")
 			return
 		}
-		_, _ = tx.Exec(`DELETE FROM oauth_codes WHERE hash=?`, hashToken(code)) // single use
+		// Single use: only the request whose DELETE removes the row may continue.
+		res, err := tx.Exec(`DELETE FROM oauth_codes WHERE hash=?`, hashToken(code))
+		if n, nerr := rowsAffected(res, err); nerr != nil || n != 1 {
+			oauthErr(w, 400, "invalid_grant", "code already used")
+			return
+		}
 		if err := tx.Commit(); err != nil {
-			oauthErr(w, 500, "server_error", "")
+			oauthErr(w, 400, "invalid_grant", "code already used")
 			return
 		}
 		sum := sha256.Sum256([]byte(verifier))
@@ -427,25 +597,73 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 			oauthErr(w, 400, "invalid_grant", "verification failed")
 			return
 		}
-		writeJSON(w, 200, a.issue(clientID, agent))
+		out, err := a.issue(clientID, agent, grant)
+		if err != nil {
+			oauthErr(w, 500, "server_error", "")
+			return
+		}
+		writeJSON(w, 200, out)
 	case "refresh_token":
 		rt := r.PostForm.Get("refresh_token")
-		var clientID, agent string
+		var clientID, agent, kind, grant string
 		var exp int64
-		err := a.db.QueryRow(`SELECT client_id,agent,expires FROM oauth_tokens WHERE hash=? AND kind='refresh'`, hashToken(rt)).Scan(&clientID, &agent, &exp)
+		tx, err := a.db.Begin()
+		if err != nil {
+			oauthErr(w, 500, "server_error", "")
+			return
+		}
+		defer tx.Rollback()
+		err = tx.QueryRow(`SELECT client_id,agent,expires,kind,grant_id FROM oauth_tokens WHERE hash=? AND kind IN ('refresh','refresh_used')`, hashToken(rt)).Scan(&clientID, &agent, &exp, &kind, &grant)
 		if err != nil || time.Now().Unix() > exp {
 			oauthErr(w, 400, "invalid_grant", "refresh token invalid")
+			return
+		}
+		if kind == "refresh_used" {
+			// A rotated refresh token came back: assume theft and revoke the whole grant.
+			_ = tx.Rollback()
+			a.revokeGrant(grant)
+			audit(a.db, "admin", "oauth_refresh_reuse", clientID, "grant revoked agent="+agent)
+			oauthErr(w, 400, "invalid_grant", "refresh token reused; grant revoked")
 			return
 		}
 		if cid := r.PostForm.Get("client_id"); cid != "" && cid != clientID {
 			oauthErr(w, 400, "invalid_grant", "client mismatch")
 			return
 		}
-		_, _ = a.db.Exec(`DELETE FROM oauth_tokens WHERE hash=?`, hashToken(rt)) // rotate
-		writeJSON(w, 200, a.issue(clientID, agent))
+		// Rotate: keep the spent token as a tombstone so reuse is detectable. Exactly one caller wins.
+		res, err := tx.Exec(`UPDATE oauth_tokens SET kind='refresh_used', expires=? WHERE hash=? AND kind='refresh'`,
+			time.Now().Add(spentRefreshKeep).Unix(), hashToken(rt))
+		if n, nerr := rowsAffected(res, err); nerr != nil || n != 1 {
+			_ = tx.Rollback()
+			a.revokeGrant(grant)
+			audit(a.db, "admin", "oauth_refresh_reuse", clientID, "concurrent redemption, grant revoked agent="+agent)
+			oauthErr(w, 400, "invalid_grant", "refresh token already used; grant revoked")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			oauthErr(w, 400, "invalid_grant", "refresh token already used")
+			return
+		}
+		if grant == "" {
+			grant = randToken(12)
+		}
+		out, err := a.issue(clientID, agent, grant)
+		if err != nil {
+			oauthErr(w, 500, "server_error", "")
+			return
+		}
+		writeJSON(w, 200, out)
 	default:
 		oauthErr(w, 400, "unsupported_grant_type", "")
 	}
+}
+
+// rowsAffected returns the affected-row count of an Exec result, folding in its error.
+func rowsAffected(res sql.Result, err error) (int64, error) {
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (a *authServer) agentOK(name string) bool {

@@ -3,14 +3,14 @@ package main
 // HarnessWorkflow is a session-bound checklist, not the upstream Harness² runtime.
 // It is generated from server policy, never from peer messages.
 type HarnessWorkflow struct {
-	Enabled bool `json:"enabled"`
-	MaxIterations int `json:"max_iterations"`
-	Steps []string `json:"steps"`
+	Enabled       bool     `json:"enabled"`
+	MaxIterations int      `json:"max_iterations"`
+	Steps         []string `json:"steps"`
 }
 
 func harnessWorkflow() HarnessWorkflow {
 	return HarnessWorkflow{
-		Enabled: true,
+		Enabled:       true,
 		MaxIterations: 3,
 		Steps: []string{
 			"Define acceptance criteria and inspect the existing project before editing.",

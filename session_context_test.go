@@ -83,6 +83,7 @@ func TestSessionContextBlockedAndBranchWrap(t *testing.T) {
 	}
 	defer db.Close()
 	a := newApp(db, dir)
+	_, _ = db.Exec(`INSERT OR IGNORE INTO projects(name,remote,branch,created) VALUES('p','https://example.invalid/p','main',1)`)
 	dep, err := a.taskCreate("claude", taskCreateIn{Project: "p", Title: "first"})
 	if err != nil {
 		t.Fatal(err)

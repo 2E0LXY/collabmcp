@@ -84,6 +84,9 @@ func openDB(path string) (*sql.DB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	for _, n := range []string{"claude", "chatgpt", "gemini"} {
 		if _, err := db.Exec(`INSERT OR IGNORE INTO agents(name,enabled) VALUES(?,1)`, n); err != nil {
 			return nil, err
@@ -91,6 +94,48 @@ func openDB(path string) (*sql.DB, error) {
 	}
 	return db, nil
 }
+
+// addColumn adds a column to an existing table when it is not there yet.
+func addColumn(db *sql.DB, table, col, def string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('` + table + `')`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil && n == col {
+			found = true
+		}
+	}
+	rows.Close()
+	if found {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + def)
+	return err
+}
+
+// migrate applies additive schema changes to databases created by earlier versions.
+func migrate(db *sql.DB) error {
+	for _, c := range [][3]string{
+		{"oauth_codes", "grant_id", "TEXT NOT NULL DEFAULT ''"},
+		{"oauth_tokens", "grant_id", "TEXT NOT NULL DEFAULT ''"},
+		{"oauth_tokens", "last_used", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := addColumn(db, c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// noExpiry is the year-2100 expiry stored for credentials that never expire (dashboard API tokens
+// and OAuth refresh tokens). Nothing shortens it; revoke a token in the dashboard to end it.
+const noExpiry = int64(4102444800)
+
+// spentRefreshKeep is how long a rotated refresh token is remembered so reuse can be detected.
+const spentRefreshKeep = 30 * 24 * time.Hour
 
 func randToken(n int) string {
 	b := make([]byte, n)
@@ -134,6 +179,7 @@ func purgeExpired(db *sql.DB) {
 	now := time.Now().Unix()
 	_, _ = db.Exec(`DELETE FROM oauth_codes WHERE expires < ?`, now)
 	_, _ = db.Exec(`DELETE FROM oauth_tokens WHERE expires < ?`, now)
+	purgeUnusedClients(db, time.Now())
 	_, _ = db.Exec(`DELETE FROM sessions WHERE expires < ?`, now)
 	_, _ = db.Exec(`DELETE FROM locks WHERE expires < ?`, now)
 	_, _ = db.Exec(`DELETE FROM audit WHERE ts < ?`, now-int64(auditRetention.Seconds()))

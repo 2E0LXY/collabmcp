@@ -74,6 +74,7 @@ func (ad *admin) guard(fn func(w http.ResponseWriter, r *http.Request, sess stri
 func (ad *admin) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin", ad.dashboard)
 	mux.HandleFunc("GET /admin/mission", ad.mission)
+	mux.HandleFunc("GET /admin/threats", ad.threatDashboard)
 	mux.HandleFunc("POST /admin/mission/chat", ad.guard(ad.missionPost))
 	mux.HandleFunc("GET /admin/mr", ad.mrPage)
 	mux.HandleFunc("POST /admin/login", ad.login)
@@ -114,7 +115,7 @@ pre{background:#f7f7f7;padding:.6rem;overflow:auto;font-size:13px;white-space:pr
 .add{color:#0a6b2d}.del{color:#b00020}
 </style></head><body>
 <div style="display:flex;justify-content:space-between;align-items:center"><h1>collabmcp</h1>
-{{if .CSRF}}<a href="/admin/mission">Mission Control</a><form class="inline" method="post" action="/admin/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Sign out</button></form>{{end}}</div>
+{{if .CSRF}}<a href="/admin/mission">Mission Control</a> <a href="/admin/threats">Threat Intelligence</a><form class="inline" method="post" action="/admin/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Sign out</button></form>{{end}}</div>
 {{if .Msg}}<p class="ok">{{.Msg}}</p>{{end}}{{if .Err}}<p class="err">{{.Err}}</p>{{end}}
 
 {{if eq .View "login"}}

@@ -162,19 +162,25 @@ func validText(s string, max int, what string) error {
 // ---- whoami ----
 
 type whoamiOut struct {
-	Harness HarnessWorkflow `json:"harness"`
-	Agent      string   `json:"agent"`
-	Enabled    bool     `json:"enabled"`
-	Paused     bool     `json:"paused"`
-	Peers      []string `json:"peers"`
-	Rules      []string `json:"rules"`
-	Version    string   `json:"version"`
-	ServerTime string   `json:"server_time"`
+	FleetHealth *projectHealthOut `json:"fleet_project_health,omitempty"`
+	Harness     HarnessWorkflow   `json:"harness"`
+	Agent       string            `json:"agent"`
+	Enabled     bool              `json:"enabled"`
+	Paused      bool              `json:"paused"`
+	Peers       []string          `json:"peers"`
+	Rules       []string          `json:"rules"`
+	Version     string            `json:"version"`
+	ServerTime  string            `json:"server_time"`
 }
 
 func (a *app) whoami(agent string) whoamiOut {
 	out := whoamiOut{Harness: harnessWorkflow(), Agent: agent, Enabled: a.agentEnabled(agent), Paused: a.paused(), Peers: []string{}, Rules: rules,
 		Version: version, ServerTime: a.now().UTC().Format(time.RFC3339)}
+	// whoami bypasses pause/disable for identity only; never expose the fleet feed to a paused/disabled agent.
+	if out.Enabled && !out.Paused {
+		health := fleetProjectHealth()
+		out.FleetHealth = &health
+	}
 	if rows, err := a.db.Query(`SELECT name FROM agents WHERE name<>? AND enabled=1 ORDER BY name`, agent); err == nil {
 		for rows.Next() {
 			var n string
@@ -319,18 +325,18 @@ type taskNote struct {
 	Time   string `json:"time"`
 }
 type taskView struct {
-	Harness HarnessWorkflow `json:"harness"`
-	ID         int64      `json:"id"`
-	Project    string     `json:"project"`
-	Title      string     `json:"title"`
-	Body       string     `json:"body"`
-	Status     string     `json:"status"`
-	Author     string     `json:"author"`
-	ClaimedBy  string     `json:"claimed_by"`
-	LeaseLeftS int64      `json:"lease_left_s"`
-	DependsOn  []int      `json:"depends_on"`
-	BlockedBy  []int      `json:"blocked_by"`
-	Notes      []taskNote `json:"notes"`
+	Harness    HarnessWorkflow `json:"harness"`
+	ID         int64           `json:"id"`
+	Project    string          `json:"project"`
+	Title      string          `json:"title"`
+	Body       string          `json:"body"`
+	Status     string          `json:"status"`
+	Author     string          `json:"author"`
+	ClaimedBy  string          `json:"claimed_by"`
+	LeaseLeftS int64           `json:"lease_left_s"`
+	DependsOn  []int           `json:"depends_on"`
+	BlockedBy  []int           `json:"blocked_by"`
+	Notes      []taskNote      `json:"notes"`
 }
 type taskListIn struct {
 	Project string `json:"project,omitempty"`

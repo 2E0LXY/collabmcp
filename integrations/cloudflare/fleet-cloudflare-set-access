@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+[[ $EUID -eq 0 && -t 0 ]] || { echo 'Run interactively as root.' >&2; exit 1; }
+umask 077
+read -r -s -p 'Paste scoped Cloudflare read-only API token: ' token
+printf '\n'
+[[ $token =~ ^[A-Za-z0-9_-]{20,256}$ ]] || { echo 'Invalid token format; not saved.' >&2; exit 1; }
+tmp=$(mktemp /etc/fleet-cloudflare/.access.XXXXXX)
+trap 'rm -f "$tmp"; unset token' EXIT
+printf '%s\n' "$token" > "$tmp"
+chmod 0600 "$tmp"
+chown root:root "$tmp"
+mv -fT "$tmp" /etc/fleet-cloudflare/access
+unset token
+systemctl start fleet-cloudflare.service
+echo 'Check the Fleet AI Cloudflare One panel for API status.'

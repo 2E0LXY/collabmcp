@@ -362,10 +362,13 @@ func TestMergeOnlyViaHumanApproval(t *testing.T) {
 	if status != "open" {
 		t.Fatalf("status %s after peer approval", status)
 	}
-	// No MCP tool can reach approval: the registered tool set has no approve/merge entry point.
+	// Only merge_approved can reach a merge, and it is off until the owner allows it.
+	if _, err := a.mergeApproved(ctx, "claude", mergeApprovedIn{mr.ID, mr.Head, "merge it"}); err == nil {
+		t.Fatal("chat merge worked without a grant")
+	}
 	for _, tl := range toolList(t, a) {
 		n := tl["name"].(string)
-		if (strings.Contains(n, "merge") || strings.Contains(n, "approve")) && n != "merge_request" && n != "merge_request_list" {
+		if (strings.Contains(n, "merge") || strings.Contains(n, "approve")) && n != "merge_request" && n != "merge_request_list" && n != "merge_approved" {
 			t.Errorf("unexpected merge-capable tool %s", n)
 		}
 	}

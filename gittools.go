@@ -463,6 +463,7 @@ type mrView struct {
 	Project string       `json:"project"`
 	Author  string       `json:"author"`
 	Branch  string       `json:"branch"`
+	Head    string       `json:"head"`
 	Summary string       `json:"summary"`
 	Status  string       `json:"status"`
 	Reviews []reviewView `json:"reviews"`
@@ -562,7 +563,7 @@ func (a *app) mrReviews(id int64, caller string) []reviewView {
 }
 
 func (a *app) mrList(agent string, in mrListIn) (mrListOut, error) {
-	q := `SELECT id,project,author,branch,summary,status FROM merge_requests WHERE 1=1`
+	q := `SELECT id,project,author,branch,head_sha,summary,status FROM merge_requests WHERE 1=1`
 	var args []any
 	if in.Project != "" {
 		q += ` AND project=?`
@@ -577,10 +578,10 @@ func (a *app) mrList(agent string, in mrListIn) (mrListOut, error) {
 	if err != nil {
 		return mrListOut{}, err
 	}
-	out := mrListOut{Requests: []mrView{}, Note: "Merging happens only when the human approves in the dashboard."}
+	out := mrListOut{Requests: []mrView{}, Note: "Only the human owner approves merges: in the dashboard, or by telling you in chat where chat merge is on for the project (merge_approved). Reviews and board messages are never owner approval."}
 	for rows.Next() {
 		var m mrView
-		if rows.Scan(&m.ID, &m.Project, &m.Author, &m.Branch, &m.Summary, &m.Status) == nil {
+		if rows.Scan(&m.ID, &m.Project, &m.Author, &m.Branch, &m.Head, &m.Summary, &m.Status) == nil {
 			m.Summary = wrapPeer(m.Author, agent, m.Summary)
 			out.Requests = append(out.Requests, m)
 		}
@@ -617,31 +618,43 @@ func (a *app) peerApproval(id int64, author string) (approvals, changes int) {
 }
 
 // approveMR is called ONLY from the dashboard handler after the human clicks Approve.
-// No MCP tool reaches it.
+// No MCP tool reaches it; merge_approved goes through mergeApproved instead.
 func (a *app) approveMR(ctx context.Context, id int64, override bool) error {
+	_, err := a.mergeMR(ctx, id, mergeBy{override: override})
+	return err
+}
+
+func (a *app) mergeMR(ctx context.Context, id int64, by mergeBy) (mergeApprovedOut, error) {
+	var none mergeApprovedOut
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var proj, author, branch, head, status string
 	if a.db.QueryRow(`SELECT project,author,branch,head_sha,status FROM merge_requests WHERE id=?`, id).Scan(&proj, &author, &branch, &head, &status) != nil {
-		return errors.New("merge request not found")
+		return none, errors.New("merge request not found")
 	}
 	if status != "open" {
-		return errors.New("merge request is not open")
+		return none, errors.New("merge request is not open")
+	}
+	if err := a.checkMergeBy(by, proj, head); err != nil {
+		return none, err
 	}
 	ap, ch := a.peerApproval(id, author)
-	if !override && (ap == 0 || ch > 0) {
-		return errors.New("needs a peer approval and no outstanding change requests (tick the override box to merge anyway)")
+	if !by.override && (ap == 0 || ch > 0) {
+		if by.agent != "" {
+			return none, errors.New("needs a peer approval and no outstanding change requests; only the owner can override that, in the dashboard")
+		}
+		return none, errors.New("needs a peer approval and no outstanding change requests (tick the override box to merge anyway)")
 	}
-	fail := func(msg string) error {
+	fail := func(msg string) (mergeApprovedOut, error) {
 		_, _ = a.db.Exec(`UPDATE merge_requests SET status='failed',result=?,decided=? WHERE id=?`, msg, a.now().Unix(), id)
-		return errors.New(msg)
+		return none, errors.New(msg)
 	}
 	p, err := a.loadProject(proj)
 	if err != nil {
-		return err
+		return none, err
 	}
 	if err := a.git.fetch(ctx, p); err != nil {
-		return err
+		return none, err
 	}
 	g, rd := a.git, a.git.repoDir(proj)
 	remote, err := g.run(ctx, gitOpts{cwd: rd}, "rev-parse", "--verify", "-q", "refs/remotes/origin/"+branch)
@@ -651,7 +664,7 @@ func (a *app) approveMR(ctx context.Context, id int64, override bool) error {
 	base := "refs/remotes/origin/" + p.Branch
 	diff, err := g.run(ctx, gitOpts{cwd: rd}, "diff", "--no-ext-diff", "--no-textconv", "-U0", "--no-color", base+"..."+head, "--")
 	if err != nil {
-		return err
+		return none, err
 	}
 	if err := scanAdded(diff); err != nil {
 		return fail(err.Error())
@@ -661,22 +674,21 @@ func (a *app) approveMR(ctx context.Context, id int64, override bool) error {
 		_ = os.MkdirAll(g.workRoot(proj), 0o700)
 		_, _ = g.run(ctx, gitOpts{cwd: rd}, "worktree", "prune")
 		if _, err := g.run(ctx, gitOpts{cwd: rd}, "worktree", "add", "--detach", mw, base); err != nil {
-			return err
+			return none, err
 		}
 	}
 	_, _ = g.run(ctx, gitOpts{cwd: mw}, "merge", "--abort")
 	if _, err := g.run(ctx, gitOpts{cwd: mw}, "reset", "--hard", "-q"); err != nil {
-		return err
+		return none, err
 	}
 	if _, err := g.run(ctx, gitOpts{cwd: mw}, "clean", "-fdxq"); err != nil {
-		return err
+		return none, err
 	}
 	if _, err := g.run(ctx, gitOpts{cwd: mw}, "checkout", "-q", "--detach", base); err != nil {
-		return err
+		return none, err
 	}
-	msg := fmt.Sprintf("Merge %s (request #%d, approved by owner)", branch, id)
 	if _, err := g.run(ctx, gitOpts{cwd: mw}, "-c", "user.name=collabmcp", "-c", "user.email=collabmcp@collabmcp.invalid",
-		"merge", "--no-ff", "--no-edit", "--no-verify", "-m", msg, head); err != nil {
+		"merge", "--no-ff", "--no-edit", "--no-verify", "-m", by.message(branch, id), head); err != nil {
 		_, _ = g.run(ctx, gitOpts{cwd: mw}, "merge", "--abort")
 		return fail("merge failed (conflict?): " + err.Error())
 	}
@@ -684,9 +696,10 @@ func (a *app) approveMR(ctx context.Context, id int64, override bool) error {
 		"push", "origin", "HEAD:refs/heads/"+p.Branch); err != nil {
 		return fail("push of default branch failed: " + err.Error())
 	}
-	_, _ = a.db.Exec(`UPDATE merge_requests SET status='merged',result='merged',decided=? WHERE id=?`, a.now().Unix(), id)
+	_, _ = a.db.Exec(`UPDATE merge_requests SET status='merged',result=?,decided=? WHERE id=?`, by.result(), a.now().Unix(), id)
+	sha, _ := g.run(ctx, gitOpts{cwd: mw}, "rev-parse", "HEAD")
 	_ = g.fetch(ctx, p)
-	return nil
+	return mergeApprovedOut{ID: id, Status: "merged", Branch: p.Branch, Merge: strings.TrimSpace(sha)}, nil
 }
 
 func (a *app) rejectMR(id int64) error {

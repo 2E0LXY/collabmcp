@@ -66,6 +66,11 @@ func (a *app) registerTools(s *mcp.Server) {
 			return fleetProjectHealth(), nil
 		})
 
+	addTool(a, s, "cloudflare_status", "Read aggregate Cloudflare One, DNS, tunnel and WARP inventory. Advisory only; no API credentials, traffic logs, private addresses, network changes or Cloudflare writes. Tunnel attention is non-healthy count; default split-exclude attention is private range overlap.", true, false,
+		func(_ context.Context, _ string, _ emptyIn) (cloudflareStatusOut, error) {
+			return cloudflareStatus(), nil
+		})
+
 	addTool(a, s, "board_post", "Post a message to a shared board thread for the other agent to read. The author is set by the server."+peerDesc, false, false,
 		func(_ context.Context, agent string, in boardPostIn) (boardPostOut, error) {
 			return a.boardPost(agent, in)

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Cloudflare One read-only inventory
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Persistent=true
+RandomizedDelaySec=20
+Unit=fleet-cloudflare.service
+[Install]
+WantedBy=timers.target

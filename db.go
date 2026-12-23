@@ -69,6 +69,9 @@ CREATE TABLE IF NOT EXISTS merge_requests (
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','merged','rejected','failed')),
   result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, decided INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS merge_grants (
+  project TEXT NOT NULL, agent TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(project,agent)
+);
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY AUTOINCREMENT, mr_id INTEGER NOT NULL, reviewer TEXT NOT NULL,
   verdict TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL

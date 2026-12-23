@@ -29,8 +29,8 @@ func TestToolAnnotations(t *testing.T) {
 			t.Errorf("%s: readOnlyHint=%v, want %v", name, ro, readOnlyTools[name])
 		}
 		if !ro {
-			if d, ok := ann["destructiveHint"].(bool); !ok || d {
-				t.Errorf("%s: write tool must set destructiveHint=false", name)
+			if d, ok := ann["destructiveHint"].(bool); !ok || d != (name == "merge_approved") {
+				t.Errorf("%s: destructiveHint=%v; only merge_approved sets it true", name, d)
 			}
 		}
 	}

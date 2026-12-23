@@ -86,6 +86,7 @@ func (ad *admin) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/agents/new", ad.guard(ad.agentNew))
 	mux.HandleFunc("POST /admin/projects/new", ad.guard(ad.projectNew))
 	mux.HandleFunc("POST /admin/projects/token", ad.guard(ad.projectToken))
+	mux.HandleFunc("POST /admin/projects/chat-merge", ad.guard(ad.projectChatMerge))
 	mux.HandleFunc("POST /admin/projects/delete", ad.guard(ad.projectDelete))
 	mux.HandleFunc("POST /admin/mr/approve", ad.guard(ad.mrApprove))
 	mux.HandleFunc("POST /admin/mr/reject", ad.guard(ad.mrReject))
@@ -165,11 +166,14 @@ pre{background:#f7f7f7;padding:.6rem;overflow:auto;font-size:13px;white-space:pr
 {{else}}<tr><td colspan="6">None.</td></tr>{{end}}</table>
 
 <h2>Projects</h2>
-<table><tr><th>Name</th><th>Remote</th><th>Default</th><th>Push token</th><th></th></tr>
+<table><tr><th>Name</th><th>Remote</th><th>Default</th><th>Push token</th><th>Chat merge</th><th></th></tr>
 {{range .Projects}}<tr><td>{{.Name}}</td><td><code>{{.Remote}}</code></td><td>{{.Branch}}</td><td>{{if .HasToken}}stored (encrypted){{else}}none{{end}}
 <form method="post" action="/admin/projects/token"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><input type="password" name="token" placeholder="new token (blank clears)" autocomplete="off"><button>Set</button></form></td>
+<td>{{$p := .Name}}{{if .ChatMerge}}<form method="post" action="/admin/projects/chat-merge"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{$p}}">
+{{range .ChatMerge}}<label style="display:block"><input type="checkbox" name="agent" value="{{.Agent}}" style="width:auto"{{if .On}} checked{{end}}> {{.Agent}}</label>{{end}}<button aria-label="Save chat merge for {{$p}}">Save</button></form>{{else}}dashboard only{{end}}</td>
 <td><form class="inline" method="post" action="/admin/projects/delete" onsubmit="return confirm('Remove {{.Name}} and its local clones?')"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="danger">Remove</button></form></td></tr>
-{{else}}<tr><td colspan="5">No projects yet.</td></tr>{{end}}</table>
+{{else}}<tr><td colspan="6">No projects yet.</td></tr>{{end}}</table>
+<p><b>Chat merge</b> lets a ticked agent merge a peer-approved request when you tell it to in chat. The server cannot see your chat, so ticking an agent means trusting it to act only on your word. Every use is in the audit log.</p>
 <div class="card"><h3>Register project</h3>
 <form method="post" action="/admin/projects/new" autocomplete="off"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <div class="row"><label>Name<input name="name" required pattern="[a-z0-9][a-z0-9._-]{0,39}"></label>
@@ -246,6 +250,7 @@ type (
 	projRow struct {
 		Name, Remote, Branch string
 		HasToken             bool
+		ChatMerge            []mergeGrantRow
 	}
 	clientRow struct{ ID, Name, Agent, Created string }
 	auditRow  struct{ TS, Actor, Tool, Detail, Result string }
@@ -330,6 +335,9 @@ func (ad *admin) dashboardData(csrf, msg, errMsg string) pageData {
 			d.Projects = append(d.Projects, x)
 		}
 	})
+	for i := range d.Projects {
+		d.Projects[i].ChatMerge = ad.mergeGrantRows(d.Projects[i].Name, d.Agents)
+	}
 	each(`SELECT id,project,branch,author,status FROM merge_requests ORDER BY (status='open') DESC, id DESC LIMIT 30`, func(r scanner) {
 		var x mrRow
 		if r.Scan(&x.ID, &x.Project, &x.Branch, &x.Author, &x.Status) == nil {
@@ -599,6 +607,7 @@ func (ad *admin) projectDelete(w http.ResponseWriter, r *http.Request, _ string)
 		back(w, r, "", "Invalid name")
 		return
 	}
+	_, _ = ad.db.Exec(`DELETE FROM merge_grants WHERE project=?`, name)
 	_, _ = ad.db.Exec(`DELETE FROM projects WHERE name=?`, name)
 	removeAll(ad.app.git.repoDir(name))
 	removeAll(ad.app.git.workRoot(name))
@@ -606,7 +615,7 @@ func (ad *admin) projectDelete(w http.ResponseWriter, r *http.Request, _ string)
 	back(w, r, "Removed "+name, "")
 }
 
-// ---- merge requests: the only path to a merge ----
+// ---- merge requests: owner approval in the dashboard (see chat_merge.go for approval in chat) ----
 
 func (ad *admin) mrApprove(w http.ResponseWriter, r *http.Request, _ string) {
 	id, _ := strconv.ParseInt(r.PostForm.Get("id"), 10, 64)
